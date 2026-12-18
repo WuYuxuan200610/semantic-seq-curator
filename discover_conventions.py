@@ -97,8 +97,12 @@ VERDICT_MEANING = {
 SUSPECT_PATTERNS = [
     ("star_bracket_number", re.compile(r"\*\[ *(\d+)\]\*"),
      "星号方括号数字记号，如 *[19]*"),
+    ("angle_modification_tag", re.compile(r"<[^<>\s]+>"),
+     "尖括号修饰标签，如 <m6A>"),
+    ("tilde_question_tag", re.compile(r"~[^\s~]*\?[^\s~]*~"),
+     "波浪号与问号组合记号，如 ~?~"),
     ("lowercase_letters", re.compile(r"[a-z]"),
-     "小写字母（比对惯例中常代表低置信度/可变位点）"),
+     "小写字母（大小写可能代表低置信度、软屏蔽等约定之一，语义须由数据实证）"),
     ("gap_characters", re.compile(r"[-.]"),
      "比对缺口字符 - 或 ."),
     ("digit_run", re.compile(r"\d+"),
@@ -178,7 +182,7 @@ PROMPT_TEMPLATE = """你是资深生物信息数据管家。下面是一份序�
 3. rationale 说明你为什么这么猜，一句话。
 
 只输出 JSON 数组，元素格式：
-{{"pattern": "<记号名>", "hypothesis": "<计数|固定宽度注解|低置信度位点|修饰|噪声|其它>",
+{{"pattern": "<记号名>", "hypothesis": "<计数|固定宽度注解|大小写约定|修饰|噪声|其它>",
   "rationale": "<一句话>", "prediction": "<上面清单里的字串，或空串>"}}
 
 扫描结果：
@@ -207,8 +211,8 @@ def _mock_llm(prompt: str) -> str:
          "rationale": "数字很像被替换掉的碱基个数", "prediction": "span_equals_number_in_token"},
         {"pattern": "star_bracket_number", "hypothesis": "固定宽度注解",
          "rationale": "它也可能只是个不占真实位置的标记", "prediction": "span_equals_token_width"},
-        {"pattern": "lowercase_letters", "hypothesis": "低置信度位点",
-         "rationale": "比对惯例中小写是低置信度", "prediction": "span_equals_token_width"},
+        {"pattern": "lowercase_letters", "hypothesis": "大小写约定",
+         "rationale": "小写可能采用比对中的大小写约定，具体语义待验证", "prediction": "span_equals_token_width"},
     ], ensure_ascii=False)
 
 
@@ -265,8 +269,10 @@ def _flank(seq, start, end, direction, want):
     """取目标记号旁的侧翼，**只收字母**并在收够 want 个后停止。
 
     只收字母是刻意的：参照列是干净的序列，只有字母能在里面定位；
-    一旦把 `*`、`[`、`-` 这些噪声收进侧翼，锚点就永远找不到——
-    这会静默地把样本数变成 0（本模块早期的真实缺陷）。
+    一旦把 `*`、`[`、`-` 这些噪声收进侧翼，锚点就永远找不到。
+
+    若侧翼短是因为到达序列边界（例如记号靠近序列开头，左侧只剩 3 个字母），
+    允许使用这段短侧翼（至少 1 个字母）；只有被噪声截断且不足 MIN_FLANK 才放弃。
     """
     out = []
     i = start - 1 if direction < 0 else end
@@ -276,7 +282,9 @@ def _flank(seq, start, end, direction, want):
             i += direction
         else:
             break          # 碰到噪声就停，宁可侧翼短也不污染锚点
-    if len(out) < MIN_FLANK:
+    at_boundary = (i < 0) if direction < 0 else (i >= len(seq))
+    min_allowed = 1 if at_boundary else MIN_FLANK
+    if len(out) < min_allowed:
         return None
     if direction < 0:
         out.reverse()      # 向左收集是逆序的，必须翻回来才能当锚点
@@ -296,7 +304,7 @@ def probe_anchor_span(csv_path, seq_col, ref_col, regex_src, flank, sample_limit
         reader = csv.DictReader(f)
         for row in reader:
             seq = row.get(seq_col) or ""
-            ref = (row.get(ref_col) or "").upper()
+            ref = rna_to_dna(row.get(ref_col) or "").upper()
             if not seq or not ref:
                 continue
             for m in regex.finditer(seq):

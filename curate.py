@@ -15,7 +15,8 @@
     protein-extended 20 + X + B Z J U O *          （ESM 类词表）
 
 映射规则（保证输出字符必属目标字母表）：
-    小写字母        → 大写（低置信度/可变碱基来源，计入审计）
+    小写字母        → 大写（大小写本身可能是低置信度、软屏蔽等约定之一，
+                        具体语义须由数据实证；这里只记录“大小写来源”，不据此宣称语义）
     IUPAC 模糊码    → fallback（核酸 N / 蛋白 X）  ← 目标词表不支持时
     gap  '-' '.'    → fallback（默认）或删除（--gaps drop）
     占位符 *[k]*    → k 个 fallback（k 已实证为丢失碱基数）
@@ -64,7 +65,8 @@ ALPHABET_PROFILES = {
 }
 ALPHABET_CHOICES = ("auto",) + tuple(ALPHABET_PROFILES)
 DECISION_REASONS = {
-    "小写→大写": "比对惯例中大小写代表低置信度/可变位点；大写是该字母的合法 token。",
+    "小写→大写": "大小写可能是低置信度、软屏蔽等约定之一，具体语义须由数据实证；"
+                "这里只做字母归一化，不据此宣称生物学语义。",
     "模糊码→fallback": "目标字母表不含该模糊码；映射为 N/X（未知）以成为合法输入。",
     "模糊码(合法·保留)": "目标字母表（*-iupac）本身支持该模糊码，无需映射。",
     "gap→fallback": "目标字母表不含 gap 字符；映射为 N/X 或按 --gaps drop 删除。",
@@ -113,12 +115,13 @@ def resolve_alphabet(seq_type: str, alphabet: str) -> str:
     }.get(seq_type, "nucleic-mixed")
 
 
-def clean_sequence(sequence: str, seq_type: str = "auto",
-                   placeholder_mode: str = "expand", alphabet: str = "auto",
-                   gaps: str = "substitute", unknown: str = "substitute"):
-    """把序列映射进目标字母表；返回 (结果, 映射审计, 类型, 字母表名)。
+def _clean_core(sequence: str, alignment=None, seq_type: str = "auto",
+                placeholder_mode: str = "expand", alphabet: str = "auto",
+                gaps: str = "substitute", unknown: str = "substitute"):
+    """逐字符映射序列；若给了 alignment，则同步生成对齐后的注释列。
 
-    保证：结果中每个字符都 ∈ 该字母表的 allowed（除非按 drop 删除）。
+    长度变化只来自两处：占位符展开、以及 gap/未知字符按 drop 删除。
+    这两种情况下列表始终成对推进，不会出现“序列删了、注释没删”。
     """
     if placeholder_mode not in PLACEHOLDER_MODES:
         raise ValueError(f"未知占位符模式：{placeholder_mode}")
@@ -128,6 +131,8 @@ def clean_sequence(sequence: str, seq_type: str = "auto",
         raise ValueError(f"未知 gap 模式：{gaps}")
     if unknown not in UNKNOWN_MODES:
         raise ValueError(f"未知未知字符模式：{unknown}")
+    if alignment is not None and len(alignment) != len(sequence):
+        raise ValueError("alignment length must equal sequence length")
 
     actual_type = infer_sequence_type(sequence) if seq_type == "auto" else seq_type
     profile_name = resolve_alphabet(actual_type, alphabet)
@@ -136,6 +141,7 @@ def clean_sequence(sequence: str, seq_type: str = "auto",
 
     stats = collections.Counter()
     out = []
+    aout = [] if alignment is not None else None
     i = 0
     while i < len(sequence):
         match = PLACEHOLDER_RE.match(sequence, i)
@@ -145,9 +151,14 @@ def clean_sequence(sequence: str, seq_type: str = "auto",
                 out.append(fallback * k)
                 stats["占位符→fallback×k"] += 1
                 stats["占位符还原字符数"] += k
+                if aout is not None:
+                    span = alignment[i:match.end()]
+                    aout.append(span[0] * k if span and len(set(span)) == 1 else "." * k)
             else:
                 out.append(match.group(0))
                 stats["占位符(保留·人工复核)"] += 1
+                if aout is not None:
+                    aout.append(alignment[i:match.end()])
             i = match.end()
             continue
 
@@ -159,12 +170,16 @@ def clean_sequence(sequence: str, seq_type: str = "auto",
                 stats["小写→大写"] += 1
             else:
                 out.append(upper)
+            if aout is not None:
+                aout.append(alignment[i])
         elif ch in GAPS:
             if gaps == "drop":
                 stats["gap(删除)"] += 1
             else:
                 out.append(fallback)
                 stats["gap→fallback"] += 1
+                if aout is not None:
+                    aout.append(alignment[i])
         elif upper in IUPAC_AMBIG or upper in PROTEIN_AMBIG or upper in PROTEIN_MODIFICATIONS:
             # 字母表不含该模糊码/特殊状态
             if unknown == "drop":
@@ -172,15 +187,31 @@ def clean_sequence(sequence: str, seq_type: str = "auto",
             else:
                 out.append(fallback)
                 stats[f"{upper}→{fallback}"] += 1
+                if aout is not None:
+                    aout.append(alignment[i])
         else:
             if unknown == "drop":
                 stats["未知(删除)"] += 1
             else:
                 out.append(fallback)
                 stats[f"未知字符→{fallback}"] += 1
+                if aout is not None:
+                    aout.append(alignment[i])
         i += 1
 
-    cleaned = "".join(out)
+    return ("".join(out), ("".join(aout) if aout is not None else None),
+            stats, actual_type, profile_name)
+
+
+def clean_sequence(sequence: str, seq_type: str = "auto",
+                   placeholder_mode: str = "expand", alphabet: str = "auto",
+                   gaps: str = "substitute", unknown: str = "substitute"):
+    """把序列映射进目标字母表；返回 (结果, 映射审计, 类型, 字母表名)。
+
+    保证：结果中每个字符都 ∈ 该字母表的 allowed（除非按 drop 删除）。
+    """
+    cleaned, _, stats, actual_type, profile_name = _clean_core(
+        sequence, None, seq_type, placeholder_mode, alphabet, gaps, unknown)
     return cleaned, stats, actual_type, profile_name
 
 
@@ -192,26 +223,22 @@ def agent_clean(sequence: str, seq_type: str = "auto",
 
 
 def restore_aligned_column(original_seq: str, original_align: str,
-                           placeholder_mode: str = "expand") -> str:
-    """把与序列逐位对齐的注释列（如二级结构串）按同一占位符规则同步还原。
+                           placeholder_mode: str = "expand",
+                           gaps: str = "substitute",
+                           unknown: str = "substitute",
+                           alphabet: str = "auto",
+                           seq_type: str = "auto") -> str:
+    """把与序列逐位对齐的注释列（如二级结构串）按同一清洗规则同步变换。
 
     注释列不是模型输入，因此只做长度对齐处理，不做字母表映射。
+    - 占位符展开 / 保留：与序列同步；
+    - --gaps drop、--unknown drop：同步删掉对应位置的注释字符；
+    - 原长不等时由调用方隔离整行；这里仅兜底返回原值。
     """
-    if placeholder_mode != "expand" or len(original_align) != len(original_seq):
+    if len(original_align) != len(original_seq):
         return original_align
-    out = []
-    i = 0
-    while i < len(original_seq):
-        m = PLACEHOLDER_RE.match(original_seq, i)
-        if m:
-            k = int(m.group(1))
-            span = original_align[i:m.end()]
-            out.append(span[0] * k if span and len(set(span)) == 1 else "." * k)
-            i = m.end()
-            continue
-        out.append(original_align[i])
-        i += 1
-    return "".join(out)
+    return _clean_core(original_seq, original_align, seq_type, placeholder_mode,
+                       alphabet, gaps, unknown)[1]
 
 
 def _sequence_profile(value: str):
@@ -384,13 +411,12 @@ def run(args) -> dict:
     os.makedirs(args.out, exist_ok=True)
     out_csv = os.path.join(args.out, "cleaned.csv")
     out_summary = os.path.join(args.out, "curation_summary.json")
+    out_ledger = os.path.join(args.out, "curation_ledger.jsonl")
+    out_rejected = os.path.join(args.out, "rejected.csv")
+    # 干净模型输入表：列名与输入一致，序列/注释列原位替换为清洗值；
+    # 不再把原始脏列和逐行 JSON 混入同一张表（否则下游按原列名读取会吞到脏数据）。
     out_fields = list(fieldnames)
-    for col in seq_cols:
-        out_fields.extend([f"{col}_curated", f"{col}_seq_type",
-                           f"{col}_alphabet", f"{col}_curation_summary"])
-    for col in align_cols:
-        out_fields.append(f"{col}_curated")
-    out_fields.append("curation_summary")
+    rejected_fields = list(fieldnames) + ["_source_row_index", "_rejection_reason"]
 
     overall = collections.Counter()
     per_column = {col: collections.Counter() for col in seq_cols}
@@ -398,34 +424,69 @@ def run(args) -> dict:
     per_column_alpha = {col: collections.Counter() for col in seq_cols}
     per_column_nonempty = collections.Counter()
     allowed_union = {col: set() for col in seq_cols}
-    n_rows = 0
+    n_rows = n_clean = n_rejected = 0
     lengths_changed = 0
     placeholders_seen = 0
     n_restored = 0
-    align_misaligned = 0
+    rejected_reasons = collections.Counter()
     in_loop_violations = 0
 
     with open(path, encoding="utf-8-sig", errors="replace", newline="") as src, \
-            open(out_csv, "w", encoding="utf-8-sig", newline="") as dst:
+            open(out_csv, "w", encoding="utf-8-sig", newline="") as dst, \
+            open(out_rejected, "w", encoding="utf-8-sig", newline="") as rdst, \
+            open(out_ledger, "w", encoding="utf-8", newline="\n") as lf:
         reader = csv.DictReader(src)
         writer = csv.DictWriter(dst, fieldnames=out_fields, extrasaction="ignore")
+        rej_writer = csv.DictWriter(rdst, fieldnames=rejected_fields, extrasaction="ignore")
         writer.writeheader()
+        rej_writer.writeheader()
         for row in reader:
             n_rows += 1
-            row_details = []
+            # 1) 先查显式配对的原始长度。任一对不等 => 整行隔离，不尝试“半清洗”。
+            mismatch_reasons = []
+            for scol, acol in align_pairs:
+                sval, aval = row.get(scol) or "", row.get(acol) or ""
+                if sval and aval and len(aval) != len(sval):
+                    mismatch_reasons.append(
+                        f"{scol}(len={len(sval)}) != {acol}(len={len(aval)})")
+            if mismatch_reasons:
+                n_rejected += 1
+                reason = "原长不一致，整行隔离：" + "；".join(mismatch_reasons)
+                rejected_reasons[reason] += 1
+                rej_row = dict(row)
+                rej_row["_source_row_index"] = n_rows
+                rej_row["_rejection_reason"] = reason
+                rej_writer.writerow(rej_row)
+                lf.write(json.dumps({"row_index": n_rows, "status": "rejected",
+                                     "rejection_reason": reason},
+                                    ensure_ascii=False) + "\n")
+                continue
+
+            n_clean += 1
+            row_columns = {}
+            row_length_changed = False
             for col in seq_cols:
                 value = row.get(col) or ""
+                paired = align_for_seq.get(col, [])
+                first_align = (row.get(paired[0]) or "") if paired else None
                 if not value:
-                    for suffix in ("_curated", "_seq_type", "_alphabet",
-                                   "_curation_summary"):
-                        row[f"{col}{suffix}"] = ""
+                    empty_detail = {
+                        "sequence_type": "unknown", "target_alphabet": "",
+                        "original_length": 0, "curated_length": 0,
+                        "mapping": {}, "empty": True}
+                    for acol in paired:
+                        avalue = row.get(acol) or ""
+                        row[acol] = ""
+                        empty_detail.setdefault("align_columns", {})[acol] = {
+                            "original_length": len(avalue), "curated_length": 0,
+                            "note": "序列为空，注释同步清空"}
+                    row_columns[col] = empty_detail
                     continue
-                cleaned, stats, actual_type, profile_name = clean_sequence(
-                    value, args.seq_type, args.placeholder, args.alphabet,
-                    args.gaps, args.unknown)
+                cleaned, fixed_first, stats, actual_type, profile_name = _clean_core(
+                    value, first_align if paired else None, args.seq_type,
+                    args.placeholder, args.alphabet, args.gaps, args.unknown)
                 allowed = ALPHABET_PROFILES[profile_name]["allowed"]
                 allowed_union[col] |= allowed
-                # 即时保证：输出字符必须全在字母表内
                 bad = {c for c in cleaned if c not in allowed}
                 if bad:
                     in_loop_violations += 1
@@ -434,7 +495,7 @@ def run(args) -> dict:
                 placeholders_seen += n_ph
                 n_restored += stats.get("占位符还原字符数", 0)
                 if len(cleaned) != len(value):
-                    lengths_changed += 1
+                    row_length_changed = True
                 overall.update(stats)
                 per_column[col].update(stats)
                 per_column_types[col][actual_type] += 1
@@ -450,37 +511,40 @@ def run(args) -> dict:
                 }
                 if n_ph:
                     detail["placeholders"] = n_ph
-                row[f"{col}_curated"] = cleaned
-                row[f"{col}_seq_type"] = actual_type
-                row[f"{col}_alphabet"] = profile_name
-                row_details.append(detail)
+                row[col] = cleaned
 
-                for acol in align_for_seq.get(col, []):
+                for ai, acol in enumerate(paired):
                     avalue = row.get(acol) or ""
                     if not avalue:
-                        row[f"{acol}_curated"] = ""
-                        continue
-                    if len(avalue) != len(value):
-                        align_misaligned += 1
-                        row[f"{acol}_curated"] = avalue
-                        detail.setdefault("align_columns", {})[acol] = "跳过：原长不一致"
-                        continue
-                    fixed = restore_aligned_column(value, avalue, args.placeholder)
-                    row[f"{acol}_curated"] = fixed
+                        row[acol] = ""
+                        fixed = ""
+                    elif ai == 0:
+                        fixed = fixed_first
+                        row[acol] = fixed
+                    else:
+                        fixed = restore_aligned_column(
+                            value, avalue, args.placeholder, args.gaps,
+                            args.unknown, args.alphabet, args.seq_type)
+                        row[acol] = fixed
                     detail.setdefault("align_columns", {})[acol] = {
                         "original_length": len(avalue), "curated_length": len(fixed)}
-                row[f"{col}_curation_summary"] = json.dumps(detail, ensure_ascii=False)
-            row["curation_summary"] = json.dumps(
-                {"columns": row_details}, ensure_ascii=False) if row_details else ""
+                row_columns[col] = detail
+            if row_length_changed:
+                lengths_changed += 1
             writer.writerow(row)
+            lf.write(json.dumps({"row_index": n_rows, "status": "cleaned",
+                                 "columns": row_columns},
+                                ensure_ascii=False) + "\n")
 
-    # 独立复核：重新读回成品，逐字符确认全部落在目标字母表内
+    # 读回成品自检：逐字符确认全部落在目标字母表内，并检查对齐长度
     violations = collections.Counter()
     checked_chars = 0
+    align_rows_checked = 0
+    align_mismatched = 0
     with open(out_csv, encoding="utf-8-sig", newline="") as check:
         for out_row in csv.DictReader(check):
             for col in seq_cols:
-                value = out_row.get(f"{col}_curated") or ""
+                value = out_row.get(col) or ""
                 if not value:
                     continue
                 allowed = allowed_union[col]
@@ -488,10 +552,18 @@ def run(args) -> dict:
                 for ch in value:
                     if ch not in allowed:
                         violations[f"{col}:{ch}"] += 1
+            for scol, acol in align_pairs:
+                a, b = out_row.get(scol) or "", out_row.get(acol) or ""
+                if a and b:
+                    align_rows_checked += 1
+                    if len(a) != len(b):
+                        align_mismatched += 1
 
     summary = {
-        "input": path,
+        "input": os.path.basename(path),
         "rows": n_rows,
+        "rows_cleaned": n_clean,
+        "rows_rejected": n_rejected,
         "sequence_columns": seq_cols,
         "seq_type_override": args.seq_type,
         "target_alphabet": args.alphabet,
@@ -515,28 +587,49 @@ def run(args) -> dict:
         "placeholders_seen": placeholders_seen,
         "chars_restored": n_restored,
         "rows_with_length_change": lengths_changed,
-        "align_column_skipped": align_misaligned,
+        "rejected_reasons": dict(rejected_reasons),
+        "ledger_file": os.path.basename(out_ledger),
+        "rejected_file": os.path.basename(out_rejected),
+        "output_table": {
+            "file": os.path.basename(out_csv),
+            "columns": out_fields,
+            "contains_raw_sequence_columns": False,
+            "sequence_columns_replaced_in_place": True,
+        },
         "alphabet_check": {
             "checked_chars": checked_chars,
             "violations": dict(violations),
             "passed": not violations and in_loop_violations == 0,
         },
+        "align_check": {
+            "checked_rows": align_rows_checked,
+            "mismatched_rows": align_mismatched,
+            "passed": align_mismatched == 0,
+        },
         "notes": [
+            "输出模型表与输入同列名：序列列、对齐注释列已原位替换为清洗值；"
+            "原始脏列不保留在该表中。",
+            "逐行逐列变换账本在独立文件 curation_ledger.jsonl；"
+            "原长失配行整行隔离在 rejected.csv，不静默截断、不混入模型表。",
             "输出保证只含目标字母表内的字符：非标准字符被映射为 N/X 或按选项删除。",
-            "IUPAC 模糊码在严格字母表下映射为 N/X（与 cleanfa 选择一致）；"
+            "IUPAC 模糊码在严格字母表下映射为 N/X；"
             "若 tokenizer 支持，用 --alphabet dna-iupac / rna-iupac 原样保留。",
-            "gap 默认映射为 N/X 以保持与结构注释的逐位对齐；--gaps drop 则删除。",
+            "gap 默认映射为 N/X 以保持与结构注释的逐位对齐；"
+            "--gaps drop 删除 gap 时，对齐注释列的对应位置同步删除。",
             "占位符 *[k]* 按 k 个 N/X 还原（k 已用未损坏 FASTA 侧翼锚定实证）。",
-            "小写代表低置信度/可变位点，转大写后是该字母的合法 token；映射计入审计。",
-            "每行每列的映射明细写在 <列名>_curation_summary，可逐字符复查。",
-            "注释列（--align-col，如 Structure）不是模型输入，只做长度对齐，不做字母表映射。",
-            "原文件不改动。",
+            "小写字母只做大小写归一化；小写代表低置信度还是软屏蔽等约定须由数据实证，"
+            "本工具不据此默认下语义结论。",
+            "注释列（--align-col，如 Structure）不是模型输入，只做同步对齐处理，"
+            "不做字母表映射。",
+            "原文件不改动；输入路径只记录文件名，不写本机绝对路径。",
         ],
     }
     with open(out_summary, "w", encoding="utf-8") as dst:
         json.dump(summary, dst, ensure_ascii=False, indent=2)
     summary["out_csv"] = out_csv
     summary["out_summary"] = out_summary
+    summary["out_ledger"] = out_ledger
+    summary["out_rejected"] = out_rejected
     return summary
 
 
@@ -555,7 +648,8 @@ def main(argv=None):
     print("清理完成：输出可直接进模型输入口（原文件未改动）")
     print("=" * 76)
     print(f"输入    : {summary['input']}")
-    print(f"行数    : {summary['rows']:,}")
+    print(f"行数    : {summary['rows']:,}（输出 {summary['rows_cleaned']:,}，"
+          f"隔离 {summary['rows_rejected']:,}）")
     print(f"序列列  : {len(summary['sequence_columns'])} 个"
           f"（目标字母表 {summary['target_alphabet']}，gap {summary['gap_mode']}）")
     for col in summary["sequence_columns"]:
@@ -571,12 +665,19 @@ def main(argv=None):
               f"{summary['chars_restored']:,} 个字符；"
               f"长度变化行 {summary['rows_with_length_change']:,}")
     check = summary["alphabet_check"]
+    align_check = summary["align_check"]
     print(f"字母表复核: 检查 {check['checked_chars']:,} 个字符，"
           f"非法 {sum(check['violations'].values()):,}"
-          f" → {'通过 ✅' if check['passed'] else '未通过 ❌ ' + str(check['violations'])}")
-    print(f"成品    : {summary['out_csv']}")
+          f" → {'通过' if check['passed'] else '未通过 ' + str(check['violations'])}")
+    print(f"对齐复核  : 检查 {align_check['checked_rows']:,} 行，"
+          f"错位 {align_check['mismatched_rows']:,}"
+          f" → {'通过' if align_check['passed'] else '未通过'}")
+    print(f"模型表  : {summary['out_csv']}")
+    print(f"逐行账本: {summary['out_ledger']}")
+    if summary["rows_rejected"]:
+        print(f"拒绝清单: {summary['out_rejected']}")
     print(f"摘要    : {summary['out_summary']}")
-    return 0 if check["passed"] else 3
+    return 0 if check["passed"] and align_check["passed"] else 3
 
 
 if __name__ == "__main__":

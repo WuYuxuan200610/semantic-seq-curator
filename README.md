@@ -19,7 +19,9 @@
 
 - `curate.py` 运行内检查每个输出字符是否 ∈ 目标字母表；
 - [`validate_model_ready.py`](validate_model_ready.py) **故意重新实现一遍字母表定义**，
-  不 import 清理代码，重新读产物逐字符复核，并统计"出现过的禁用字符集合"。
+  不 import 清理代码，重新读产物逐字符复核，并统计"出现过的禁用字符集合"；
+  提供 `--raw-input` 时还会回到原始表，独立重算每个序列列与对齐注释列并逐字符比对，
+  同时核验被隔离行的原长确实失配。
 
 > 验证器与被验证对象共享实现，验证就没有意义。所以这份验证器是**独立副本**。
 
@@ -27,16 +29,20 @@
 
 ### 2. 每个字符的变换都可导出、可追查
 
-产物里每个序列列都带一列 `<列名>_curation_summary`（逐行 JSON）和列级映射直方图：
+逐行账本独立写成 `curation_ledger.jsonl`（每行一条 JSON），列级映射与计数汇总在
+`curation_summary.json`：
 
 ```json
-{"column": "rna_seq", "sequence_type": "rna", "target_alphabet": "rna",
- "original_length": 30, "curated_length": 26,
- "mapping": {"小写→大写": 4, "gap→fallback": 1, "占位符→fallback×k": 1}}
+{"row_index": 1, "status": "cleaned",
+ "columns": {"rna_seq": {"sequence_type": "rna", "target_alphabet": "rna",
+   "original_length": 30, "curated_length": 26,
+   "mapping": {"小写→大写": 4, "gap→fallback": 1, "占位符→fallback×k": 1}}}}
 ```
 
 "哪一列、改了多少个、改成什么"，全部是机器可读的数据，而不是隐藏在实现里。
-清理出问题时可定位到具体行、具体映射项。
+清理出问题时可定位到具体行、具体映射项。**账本不混进模型输入表**：
+`cleaned.csv` 保持与输入相同的列名，序列列与对齐注释列已原位替换为清洗值，
+可直接交给训练加载器；原始脏列不再出现在模型表中。
 
 ### 3. 寄存器保持：序列和注释列一起动，不许错位
 
@@ -48,7 +54,9 @@
 
 所以 `--align-col` 把注释列纳入同一次变换：同一条规则、同一个位置映射，同步改写。
 并且：**无法证明两列原本对齐时不会硬猜**——配对失败直接报错停止；
-个别行长度不一致则跳过该列并在该行记录原因。
+占位符展开、`--gaps drop`、`--unknown drop` 都会同步改变注释列长度。
+个别行原长不一致时，**整行隔离到 `rejected.csv`**（附行号与原因），不写入模型输入表，
+也不静默截断。
 
 ```bash
 python curate.py data.csv --align-col Structure              # 自动配对
@@ -64,7 +72,7 @@ python curate.py data.csv --align-col rna_seq=structure      # 显式指定配�
 | 显式指定的列名不存在 | 报错，列出可用字段，**不写出任何结果** |
 | 自动检测不到可信序列列 | 报错并提示用 `--seq-col` 指定，**不写出任何结果** |
 | 注释列无法与任何序列列配对 | 报错并提示用 `序列列=注释列` 显式配对 |
-| 注释列与序列原始长度不一致 | 跳过该列并记录原因，**不冒险做位置映射** |
+| 注释列与序列原始长度不一致 | **整行隔离到 `rejected.csv`**（记录行号与原因），不写入模型表，不静默截断 |
 | 输出出现字母表外字符 | 复核失败，退出码非 0 |
 
 ### 5. 未知的数据约定，用实证而不是猜测定下来
@@ -142,10 +150,12 @@ LLM 负责「提出可证伪的假设」「提出检索式」「从检索结果�
 |---|---|---|---|---|---|
 | `*[k]*` | 计数 | 跨度 == 记号里的数字 | 3,000 | **100.0%** | **CONFIRMED** |
 | `*[k]*` | 固定宽度注解 | 跨度 == 记号文本宽度 | 3,000 | 2.1% | **REFUTED** |
-| 小写字母 | 低置信度位点 | 跨度 == 记号宽度（1） | 3,013 | **100.0%** | **CONFIRMED** |
+| 小写字母 | 大小写约定 | 跨度 == 记号宽度（1） | 3,013 | **100.0%** | **CONFIRMED** |
 
-第三条的结论有实际含义：**小写字母恰好占据一个真实碱基位置**，说明它是"低置信度的碱基调用"，
-而不是被插入的注解——这正是"转大写并保留"这个处理动作的依据，而它是**被实验证明的，不是被规定的**。
+第三条的结论有实际含义，但边界要收紧：**小写字母恰好占据一个真实碱基位置**，
+说明它在长度上不是被插入的注解，而是与一个真实位置一一对应；这支持“转大写并保留”。
+它**不足以单独证明**小写代表“低置信度”——小写也可能是软屏蔽等约定之一，
+语义层结论仍须结合外部证据或数据内其它可证伪检验，不能从长度实验直接推出。
 
 当**没有参照列**时，流程自动转入第 4 阶段去查资料。离线合成演示（mock 检索，
 URL 用 `example.invalid` 占位，**不是真实文献**）：
@@ -211,7 +221,7 @@ python discover_conventions.py <raw.csv> --seq-col Sequence \
     --llm-cmd "python llm.py" --search-cmd "python search.py" --emit-rules rules.json
 ```
 
-> ⚠️ **验证状态**：两阶段文件交换与防幻觉校验已完整跑通并有单测覆盖
+> **验证状态**：两阶段文件交换与防幻觉校验已完整跑通并有单测覆盖
 > （含 BOM 容忍、字段名兼容、编造引用被拒），离线 mock 检索也已跑通。
 > 但**接上真实搜索引擎后的检索质量未做端到端验证**。
 
@@ -242,7 +252,7 @@ python discover_conventions.py examples/convention_discovery_demo.csv \
 
 | 能力 | seqkit / cleanfa / SNIP 等 | 本项目 |
 |---|---|---|
-| 字母表规范化 | ✅ 成熟、快、生态好 | ✅ 同样支持 |
+| 字母表规范化 | 成熟、快、生态好 | 同样支持 |
 | 目标词表可切换 | cleanfa 面向核酸、SNIP 面向蛋白，各自固定 | **同一入口覆盖核酸 + 蛋白**，`dna` / `rna` / `nucleic-mixed` / `dna-iupac` / `protein` / `protein-extended` 随 tokenizer 切换 |
 | 词表支持模糊码时保留信息 | 通常不具备 | `--alphabet dna-iupac` **原样保留** R/Y/W/… 而不是丢弃 |
 | 变换账本（改了什么、为什么） | 一般只给结果或计数 | **逐行 JSON + 列级直方图**，可导出复查 |
@@ -282,7 +292,7 @@ python discover_conventions.py examples/convention_discovery_demo.csv \
 
 ```bash
 python curate.py <raw.csv> --align-col Structure --out out
-python validate_model_ready.py out/cleaned.csv --align-col Sequence=Structure_curated
+python validate_model_ready.py out/cleaned.csv --raw-input <raw.csv>
 ```
 
 ### 4.2 变换账本（机器可读、逐行可查）
@@ -298,7 +308,8 @@ python validate_model_ready.py out/cleaned.csv --align-col Sequence=Structure_cu
 | 长度发生变化的行 | 5,109 |
 
 这正是"清洗"变成"契约"的地方：**改了多少、改成什么，是产物的一部分**，
-而不是隐藏在实现里。逐行明细在每行的 `<列名>_curation_summary`，列级汇总在同名 JSON。
+而不是隐藏在实现里。逐行明细在独立账本 `curation_ledger.jsonl`，列级汇总在
+`curation_summary.json`；模型输入表 `cleaned.csv` 不含这些账本列。
 
 ### 4.3 寄存器保持：不做同步会错位多少？（A/B 实验）
 
@@ -397,9 +408,9 @@ cd semantic-seq-curator
 # 1) 清理（自动检测序列列；输出保证 100% 在目标字母表内）
 python curate.py <sequences.csv> --out cleaned_output
 
-# 2) 独立复核（不复用清理代码，重新逐字符检查产物）
+# 2) 独立复核（不复用清理代码，重新逐字符检查产物，并回读原始输入重算）
 python validate_model_ready.py cleaned_output/cleaned.csv \
-    --align-col rna_seq=structure_curated
+    --raw-input <sequences.csv>
 
 # 3) 遇到陌生记号：让模型提假设、由代码跑实验判定（离线可跑）
 python discover_conventions.py examples/convention_discovery_demo.csv \
@@ -414,10 +425,8 @@ python discover_conventions.py <raw.csv> --seq-col Sequence --evidence evidence.
 # 4) 寄存器保持量化（同一数据开/关 --align-col 跑两次）
 python benchmark_alignment.py <raw.csv> --align-col Structure
 
-# 5) 自检
-python test_curate_entry.py    # 入口回归（含"全表无字母表外字符"断言）
-python test_discover.py        # 发现循环回归（观察→假设→验证→裁定）
-python test_agent.py           # 语义分类组件回归
+# 5) 自检（标准 unittest 发现入口）
+python -m unittest discover -s . -p "test_*.py"
 python run_demo.py             # 合成用例：同一字符在不同上下文得到不同决策
 ```
 
@@ -459,6 +468,7 @@ cleaned, mapping, seq_type, alphabet = clean_sequence("ACGTNacgt-*[ 2]*", alphab
 ## 六、架构
 
 ```
+SKILL.md                         Skill 入口（根目录）
 curate.py                       清理主入口（字母表驱动 + 运行内合法性断言）
 discover_conventions.py         语义专家模块：LLM 提假设 + 代码跑实验判定（§二）
 validate_model_ready.py         独立复核器（刻意不复用清理实现）
@@ -476,7 +486,7 @@ test_curate_entry.py            入口回归测试
 test_discover.py                发现循环回归测试
 test_agent.py                   语义分类组件回归测试
 run_demo.py                     合成用例演示
-docs/                           竞品调研、差异说明、Skill 定义、System Prompt
+docs/                           竞品调研、差异说明、System Prompt
 examples/                       合成数据（可直接跑通全部脚本）
 benchmark/                      对比结果与图
 ```
@@ -487,7 +497,7 @@ benchmark/                      对比结果与图
 |---|---|---|---|
 | 执行层 | `curate.py` | **否** | 已确认的规则，全量、离线、零成本、可复现 |
 | 发现层 | `discover_conventions.py` | **是** | 面对陌生数据提出并验证假设，产出规则 |
-| 复核层 | `validate_model_ready.py` | 否 | 不复用实现的独立检查 |
+| 复核层 | `validate_model_ready.py` | 否 | 不复用实现的独立检查；`--raw-input` 可回读原表重算 |
 
 规则引擎（`semantic_seq_curator/`）是执行层的内核：默认路径 `RuleReasoner` 确定性、可单测；
 `LLMReasoner` 是可替换接口，需要模型参与长尾判断时替换推理器即可，主链路不变。

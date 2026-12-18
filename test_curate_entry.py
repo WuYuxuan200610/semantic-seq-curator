@@ -1,7 +1,14 @@
-"""curate.py 入口回归测试。
+"""curate.py 入口与独立复核回归测试（标准 unittest）。
 
-重点验证**目标**：输出必须全部落在目标字母表内（模型喂得进去），
-同时映射可审计、失败不静默。使用合成小 CSV，不依赖真实用户数据。
+运行：python -m unittest discover -s . -p "test_*.py"
+或：  python test_curate_entry.py
+
+使用合成小 CSV，不依赖真实用户数据。重点验证：
+- 输出全部落在目标字母表内（能进模型输入口）；
+- 模型表与账本/拒绝清单分离；
+- 占位符、gap drop、unknown drop 时对齐注释列同步；
+- 原长失配行整行隔离，不静默截断；
+- validate_model_ready.py --raw-input 能独立回读原始输入做端到端复核。
 """
 import contextlib
 import csv
@@ -9,6 +16,7 @@ import io
 import json
 import os
 import tempfile
+import unittest
 
 from curate import (
     ALPHABET_PROFILES,
@@ -21,195 +29,316 @@ from curate import (
     restore_aligned_column,
     run,
 )
-
-FAILURES = []
-
-
-def check(name, condition):
-    print(("PASS  " if condition else "FAIL  ") + name)
-    if not condition:
-        FAILURES.append(name)
+import validate_model_ready as validator
 
 
 def all_in(seq, alphabet):
     return set(seq) <= ALPHABET_PROFILES[alphabet]["allowed"]
 
 
-# ---------------------------------------------------------------- 类型推断
-check("DNA → dna", infer_sequence_type("ACGTNacgt") == "dna")
-check("RNA → rna", infer_sequence_type("ACGUNacgu") == "rna")
-check("无 T/U 不强行区分 DNA/RNA", infer_sequence_type("ACGRN") == "nucleic")
-check("T/U 混合不互相视未知", infer_sequence_type("ACGTU") == "nucleic_mixed")
-check("蛋白 U/O 特殊状态", infer_sequence_type("MKTFUISVAKBOXZUO") == "protein")
+class CurateCoreTests(unittest.TestCase):
+    def test_type_inference(self):
+        self.assertEqual(infer_sequence_type("ACGTNacgt"), "dna")
+        self.assertEqual(infer_sequence_type("ACGUNacgu"), "rna")
+        self.assertEqual(infer_sequence_type("ACGRN"), "nucleic")
+        self.assertEqual(infer_sequence_type("ACGTU"), "nucleic_mixed")
+        self.assertEqual(infer_sequence_type("MKTFUISVAKBOXZUO"), "protein")
 
-# ------------------------------------------------- 核心：输出必须合法
-mixed_clean, mixed_stats, mixed_type, mixed_alpha = clean_sequence("ACGTUacgtu")
-check("混合核酸小写→大写且全部合法",
-      mixed_clean == "ACGTUACGTU" and all_in(mixed_clean, mixed_alpha))
+    def test_strict_alphabets_and_iupac_keep(self):
+        mixed_clean, _, _, mixed_alpha = clean_sequence("ACGTUacgtu")
+        self.assertEqual(mixed_clean, "ACGTUACGTU")
+        self.assertTrue(all_in(mixed_clean, mixed_alpha))
 
-prot_raw = "MKTNuobxj*.-"          # 含 U O B X J * gap
-prot_clean, prot_stats, prot_type, prot_alpha = clean_sequence(prot_raw)
-check("蛋白：非词表字符全部映射为 X，输出 100% 合法",
-      prot_type == "protein" and all_in(prot_clean, prot_alpha)
-      and prot_clean == "MKTNXXXXXXXX")
-check("蛋白映射逐字符可审计",
-      prot_stats["U→X"] == 1 and prot_stats["O→X"] == 1 and prot_stats["B→X"] == 1
-      and prot_stats["J→X"] == 1 and prot_stats["*→X"] == 1
-      and prot_stats["gap→fallback"] == 2)
+        prot_raw = "MKTNuobxj*.-"
+        prot_clean, prot_stats, prot_type, prot_alpha = clean_sequence(prot_raw)
+        self.assertEqual(prot_type, "protein")
+        self.assertTrue(all_in(prot_clean, prot_alpha))
+        self.assertEqual(prot_clean, "MKTNXXXXXXXX")
+        self.assertEqual(prot_stats["U→X"], 1)
+        self.assertEqual(prot_stats["O→X"], 1)
+        self.assertEqual(prot_stats["B→X"], 1)
+        self.assertEqual(prot_stats["J→X"], 1)
+        self.assertEqual(prot_stats["*→X"], 1)
+        self.assertEqual(prot_stats["gap→fallback"], 2)
 
-dna_raw = "ACGTNacgt-*[ 2]*"       # 含小写 gap 占位符
-dna_clean, dna_stats, dna_type, dna_alpha = clean_sequence(dna_raw)
-check("DNA：gap 与占位符都变成合法 token",
-      dna_type == "dna" and all_in(dna_clean, dna_alpha)
-      and dna_clean == "ACGTNACGTNNN")
-check("占位符按计数还原（k=2 → NN）而非保留标记",
-      dna_stats["占位符→fallback×k"] == 1 and "*[" not in dna_clean)
-check("gap 被映射而非保留", dna_stats["gap→fallback"] == 1 and "-" not in dna_clean)
+        dna_raw = "ACGTNacgt-*[ 2]*"
+        dna_clean, dna_stats, dna_type, dna_alpha = clean_sequence(dna_raw)
+        self.assertEqual(dna_type, "dna")
+        self.assertTrue(all_in(dna_clean, dna_alpha))
+        self.assertEqual(dna_clean, "ACGTNACGTNNN")
+        self.assertEqual(dna_stats["占位符→fallback×k"], 1)
+        self.assertNotIn("*[", dna_clean)
+        self.assertEqual(dna_stats["gap→fallback"], 1)
+        self.assertNotIn("-", dna_clean)
 
-# 严格字母表下模糊码必须映射为 N
-amb_clean, amb_stats, _, amb_alpha = clean_sequence("ACGTRYWSNACGT")
-check("严格字母表下 IUPAC 模糊码 → N",
-      amb_clean == "ACGTNNNNNACGT" and all_in(amb_clean, amb_alpha)
-      and amb_stats["R→N"] == 1 and amb_stats["Y→N"] == 1 and amb_stats["W→N"] == 1)
+        amb_clean, amb_stats, _, amb_alpha = clean_sequence("ACGTRYWSNACGT")
+        self.assertEqual(amb_clean, "ACGTNNNNNACGT")
+        self.assertTrue(all_in(amb_clean, amb_alpha))
+        self.assertEqual(amb_stats["R→N"], 1)
+        self.assertEqual(amb_stats["Y→N"], 1)
+        self.assertEqual(amb_stats["W→N"], 1)
 
-# tokenizer 支持模糊码时可原样保留
-keep_clean, keep_stats, _, keep_alpha = clean_sequence(
-    "ACGTRYWSNACGT", alphabet="dna-iupac")
-check("--alphabet dna-iupac 时模糊码合法保留（不被映射）",
-      keep_clean == "ACGTRYWSNACGT" and all_in(keep_clean, keep_alpha))
+        keep_clean, _, _, keep_alpha = clean_sequence(
+            "ACGTRYWSNACGT", alphabet="dna-iupac")
+        self.assertEqual(keep_clean, "ACGTRYWSNACGT")
+        self.assertTrue(all_in(keep_clean, keep_alpha))
 
-# 删除模式
-drop_clean, drop_stats, _, drop_alpha = clean_sequence(
-    "ACGT-ACGT", gaps="drop")
-check("--gaps drop 时 gap 被删除且输出合法",
-      drop_clean == "ACGTACGT" and all_in(drop_clean, drop_alpha)
-      and drop_stats["gap(删除)"] == 1)
-drop2_clean, _, _, drop2_alpha = clean_sequence("ACGT!ACGT", unknown="drop")
-check("--unknown drop 时未知字符被删除且输出合法",
-      drop2_clean == "ACGTACGT" and all_in(drop2_clean, drop2_alpha))
+    def test_drop_modes_and_placeholder_modes(self):
+        drop_clean, drop_stats, _, drop_alpha = clean_sequence(
+            "ACGT-ACGT", gaps="drop")
+        self.assertEqual(drop_clean, "ACGTACGT")
+        self.assertTrue(all_in(drop_clean, drop_alpha))
+        self.assertEqual(drop_stats["gap(删除)"], 1)
 
-# 边界：k=0 / keep 模式 / 未知字母表
-zero_clean, zero_stats, _, _ = clean_sequence("ACGU*[ 0]*ACGU")
-check("k=0 时占位符消失", zero_clean == "ACGUACGU"
-      and zero_stats["占位符还原字符数"] == 0)
-kept_clean, kept_stats, _, _ = clean_sequence(dna_raw, placeholder_mode="keep")
-check("keep 模式保留标记原样（供人工核对）",
-      "*[ 2]*" in kept_clean and kept_stats["占位符(保留·人工复核)"] == 1)
-try:
-    clean_sequence("ACGT", alphabet="not-an-alphabet")
-    bad_alpha = False
-except ValueError:
-    bad_alpha = True
-check("未知字母表报错", bad_alpha)
+        drop2_clean, _, _, drop2_alpha = clean_sequence(
+            "ACGT!ACGT", unknown="drop")
+        self.assertEqual(drop2_clean, "ACGTACGT")
+        self.assertTrue(all_in(drop2_clean, drop2_alpha))
 
-# 对齐注释列
-check("对齐注释列按同一计数还原",
-      restore_aligned_column("ACGU*[19]*ACGU", "ACGU~~~~~~ACGU")
-      == "ACGU" + "~" * 19 + "ACGU")
-check("原长不一致时对齐列不冒险映射",
-      restore_aligned_column("ACGU*[19]*ACGU", "SHORT") == "SHORT")
+        zero_clean, zero_stats, _, _ = clean_sequence("ACGU*[ 0]*ACGU")
+        self.assertEqual(zero_clean, "ACGUACGU")
+        self.assertEqual(zero_stats["占位符还原字符数"], 0)
 
-# ---------------------------------------------------------- 列自动检测
-_RNA_SEQ = "ACGUNACGUNACGUNACGUNacgu*[ 2]*"
-_STRUCT_PREFIX = "<<((....))>>"
-sample = [{
-    "id": f"item-{i}",
-    "dna_seq": "ACGTNACGTNACGTNACGTNacgt-",
-    "rna_seq": _RNA_SEQ,
-    "protein_seq": "MKTFUISVAKBOXZUOMKNP*",
-    "note": "this is not sequence data for machine learning",
-    # 结构列必须与 rna_seq 等长，才能被自动配对并同步还原
-    "structure": _STRUCT_PREFIX + "." * (len(_RNA_SEQ) - len(_STRUCT_PREFIX)),
-} for i in range(6)]
-fields = list(sample[0])
-check("结构列与 rna_seq 原始等长", len(sample[0]["structure"]) == len(sample[0]["rna_seq"]))
-candidates = discover_sequence_columns(fields, sample)
-candidate_names = {item["column"] for item in candidates}
-check("自动检测全部三种序列列",
-      candidate_names == {"dna_seq", "rna_seq", "protein_seq"})
-check("不误识别自然语言和结构字符串",
-      "note" not in candidate_names and "structure" not in candidate_names
-      and "id" not in candidate_names)
+        dna_raw = "ACGTNacgt-*[ 2]*"
+        kept_clean, kept_stats, _, _ = clean_sequence(
+            dna_raw, placeholder_mode="keep")
+        self.assertIn("*[ 2]*", kept_clean)
+        self.assertEqual(kept_stats["占位符(保留·人工复核)"], 1)
 
-# ------------------------------------------------------------- 端到端
-with tempfile.TemporaryDirectory() as tmp:
-    source = os.path.join(tmp, "mini.csv")
-    with open(source, "w", encoding="utf-8-sig", newline="") as dst:
-        writer = csv.DictWriter(dst, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(sample)
-    out_dir = os.path.join(tmp, "out")
-    stdout = io.StringIO()
-    with contextlib.redirect_stdout(stdout):
-        code = main([source, "--out", out_dir, "--align-col", "structure"])
-    check("入口成功返回 0", code == 0)
-    check("报告声明通过字母表复核", "通过 ✅" in stdout.getvalue())
-    with open(os.path.join(out_dir, "curation_summary.json"), encoding="utf-8") as src:
-        summary = json.load(src)
-    check("摘要记录全部三列", set(summary["sequence_columns"]) == candidate_names)
-    check("字母表复核通过且检查了字符",
-          summary["alphabet_check"]["passed"]
-          and summary["alphabet_check"]["checked_chars"] > 0)
-    check("占位符已还原并记录",
-          summary["placeholders_seen"] > 0 and summary["chars_restored"] > 0)
+        with self.assertRaises(ValueError):
+            clean_sequence("ACGT", alphabet="not-an-alphabet")
 
-    with open(os.path.join(out_dir, "cleaned.csv"), encoding="utf-8-sig", newline="") as src:
-        rows = list(csv.DictReader(src))
-    row = rows[0]
-    # 全表扫描：任何序列列的产物都不得含字母表外字符
-    leaks = []
-    for r in rows:
-        for col in candidate_names:
-            value = r.get(f"{col}_curated") or ""
-            allowed = ALPHABET_PROFILES[r.get(f"{col}_alphabet")]["allowed"]
-            leaks += [c for c in value if c not in allowed]
-    check("全表输出无任何字母表外字符（核心目标）", not leaks)
-    check("gap 已消失", "-" not in (row["dna_seq_curated"] or ""))
-    check("模糊码/特殊状态已消失",
-          not (set(row["protein_seq_curated"]) & set("BJZUO*")))
-    check("RNA 占位符已还原为 NN",
-          "NN" in row["rna_seq_curated"] and "*[" not in row["rna_seq_curated"])
-    check("每列记录目标字母表",
-          all(row.get(f"{col}_alphabet") for col in candidate_names))
-    check("每行 JSON 记录映射明细",
-          json.loads(row["rna_seq_curation_summary"]).get("mapping"))
-    check("对齐注释列同步还原且等长",
-          len(row["structure_curated"]) == len(row["rna_seq_curated"]))
-    check("对齐列不做字母表映射（仍保留结构符号）",
-          "(" in row["structure_curated"])
+    def test_alignment_sync(self):
+        self.assertEqual(
+            restore_aligned_column("ACGU*[19]*ACGU", "ACGU~~~~~~ACGU"),
+            "ACGU" + "~" * 19 + "ACGU")
+        self.assertEqual(
+            restore_aligned_column("ACGU*[19]*ACGU", "SHORT"), "SHORT")
 
-    # 失败保护
-    explicit_dir = os.path.join(tmp, "explicit")
-    try:
-        run(_parser().parse_args([
-            source, "--seq-col", "Sequence,dna_seq", "--out", explicit_dir]))
-        explicit_error = ""
-    except CurateInputError as exc:
-        explicit_error = str(exc)
-    check("显式不存在列时明确失败",
-          "指定列不存在" in explicit_error and "Sequence" in explicit_error)
-    check("显式列错误时不生成结果",
-          not os.path.exists(os.path.join(explicit_dir, "cleaned.csv")))
+        # --gaps drop 必须同步删掉注释列对应位置
+        self.assertEqual(
+            restore_aligned_column("ACGU-ACGUA", "((((.)))))", gaps="drop"),
+            "(((()))))")
+        # --unknown drop 同理
+        self.assertEqual(
+            restore_aligned_column("ACGU!ACGUA", "((((.)))))",
+                                   unknown="drop"),
+            "(((()))))")
 
-    single = run(_parser().parse_args([
-        source, "--seq-col", "dna_seq", "--out", os.path.join(tmp, "single")]))
-    check("显式单列模式不处理其他列", single["sequence_columns"] == ["dna_seq"])
 
-    no_seq = os.path.join(tmp, "no_sequence.csv")
-    with open(no_seq, "w", encoding="utf-8", newline="") as dst:
-        writer = csv.DictWriter(dst, fieldnames=["id", "note"])
-        writer.writeheader()
-        writer.writerows({"id": r["id"], "note": r["note"]} for r in sample)
-    failed_dir = os.path.join(tmp, "failed")
-    stdout = io.StringIO()
-    with contextlib.redirect_stdout(stdout):
-        failed_code = main([no_seq, "--out", failed_dir])
-    check("自动检测失败明确提示而非猜测",
-          failed_code == 2 and "未能可靠识别" in stdout.getvalue())
-    check("自动检测失败不生成结果",
-          not os.path.exists(os.path.join(failed_dir, "cleaned.csv")))
+class CurateEndToEndTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._RNA_SEQ = "ACGUNACGUNACGUNACGUNacgu*[ 2]*"
+        prefix = "<<((....))>>"
+        cls.sample = [{
+            "id": f"item-{i}",
+            "dna_seq": "ACGTNACGTNACGTNACGTNacgt-",
+            "rna_seq": cls._RNA_SEQ,
+            "protein_seq": "MKTFUISVAKBOXZUOMKNP*",
+            "note": "this is not sequence data for machine learning",
+            "structure": prefix + "." * (len(cls._RNA_SEQ) - len(prefix)),
+        } for i in range(6)]
+        cls.fields = list(cls.sample[0])
 
-print()
-if FAILURES:
-    raise SystemExit(f"失败 {len(FAILURES)} 项: {FAILURES}")
-print("所有断言通过")
+    def _write_csv(self, path, rows, fields=None):
+        fields = fields or list(rows[0])
+        with open(path, "w", encoding="utf-8-sig", newline="") as dst:
+            writer = csv.DictWriter(dst, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def test_auto_detection_does_not_misidentify(self):
+        candidates = discover_sequence_columns(self.fields, self.sample)
+        names = {item["column"] for item in candidates}
+        self.assertEqual(names, {"dna_seq", "rna_seq", "protein_seq"})
+        self.assertNotIn("note", names)
+        self.assertNotIn("structure", names)
+        self.assertNotIn("id", names)
+
+    def test_end_to_end_table_ledger_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "mini.csv")
+            self._write_csv(source, self.sample, self.fields)
+            out_dir = os.path.join(tmp, "out")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = main([source, "--out", out_dir, "--align-col", "structure"])
+            self.assertEqual(code, 0)
+            self.assertIn("通过", stdout.getvalue())
+
+            with open(os.path.join(out_dir, "curation_summary.json"),
+                      encoding="utf-8") as src:
+                summary = json.load(src)
+            self.assertEqual(set(summary["sequence_columns"]),
+                             {"dna_seq", "rna_seq", "protein_seq"})
+            self.assertTrue(summary["alphabet_check"]["passed"])
+            self.assertGreater(summary["alphabet_check"]["checked_chars"], 0)
+            self.assertGreater(summary["placeholders_seen"], 0)
+            self.assertGreater(summary["chars_restored"], 0)
+            self.assertEqual(summary["rows_cleaned"], 6)
+            self.assertEqual(summary["rows_rejected"], 0)
+            self.assertFalse(summary["output_table"]["contains_raw_sequence_columns"])
+
+            with open(os.path.join(out_dir, "cleaned.csv"),
+                      encoding="utf-8-sig", newline="") as src:
+                reader = csv.DictReader(src)
+                rows = list(reader)
+                out_fields = reader.fieldnames
+            row = rows[0]
+
+            # 纯模型表：列名与输入一致；不保留脏原列、不内嵌账本
+            self.assertEqual(out_fields, self.fields)
+            self.assertNotIn("rna_seq_curated", out_fields)
+            self.assertNotIn("curation_summary", out_fields)
+            self.assertFalse(any(c.endswith("_curated") for c in out_fields))
+
+            leaks = []
+            for r in rows:
+                for col in summary["sequence_columns"]:
+                    allowed = ALPHABET_PROFILES[
+                        (summary["columns"][col]["alphabets"] and
+                         list(summary["columns"][col]["alphabets"])[0])]["allowed"]
+                    leaks += [c for c in (r.get(col) or "") if c not in allowed]
+            self.assertEqual(leaks, [])
+            self.assertNotIn("-", row["dna_seq"])
+            self.assertFalse(set(row["protein_seq"]) & set("BJZUO*"))
+            self.assertIn("NN", row["rna_seq"])
+            self.assertNotIn("*[", row["rna_seq"])
+            self.assertEqual(len(row["structure"]), len(row["rna_seq"]))
+            self.assertIn("(", row["structure"])
+
+            ledger_path = os.path.join(out_dir, "curation_ledger.jsonl")
+            with open(ledger_path, encoding="utf-8") as src:
+                ledger = [json.loads(line) for line in src if line.strip()]
+            self.assertEqual(len(ledger), 6)
+            self.assertTrue(all(rec["status"] == "cleaned" for rec in ledger))
+            first_cols = ledger[0]["columns"]
+            self.assertTrue(first_cols["rna_seq"]["mapping"])
+            self.assertEqual(first_cols["rna_seq"]["target_alphabet"],
+                             list(summary["columns"]["rna_seq"]["alphabets"])[0])
+
+            # 独立复核：回读原始输入，逐字符重算；应通过
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                vcode = validator.main([
+                    os.path.join(out_dir, "cleaned.csv"),
+                    "--raw-input", source])
+            self.assertEqual(vcode, 0, buf.getvalue())
+            self.assertIn("全部通过", buf.getvalue())
+
+    def test_gap_drop_sync_and_mismatch_isolation(self):
+        rows = [
+            {"id": "ok", "rna_seq": "ACGU-ACGUA",
+             "structure_mask": "((((.)))))"},
+            {"id": "bad", "rna_seq": "ACGU-ACGUA",
+             "structure_mask": "((((.))))"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "x.csv")
+            self._write_csv(source, rows)
+            out_dir = os.path.join(tmp, "out")
+            summary = run(_parser().parse_args([
+                source, "--seq-col", "rna_seq", "--align-col",
+                "rna_seq=structure_mask", "--out", out_dir, "--gaps", "drop"]))
+            self.assertEqual(summary["rows_cleaned"], 1)
+            self.assertEqual(summary["rows_rejected"], 1)
+            self.assertTrue(summary["align_check"]["passed"])
+
+            with open(os.path.join(out_dir, "cleaned.csv"),
+                      encoding="utf-8-sig", newline="") as src:
+                got = list(csv.DictReader(src))
+            self.assertEqual([g["id"] for g in got], ["ok"])
+            self.assertEqual(got[0]["rna_seq"], "ACGUACGUA")
+            self.assertEqual(got[0]["structure_mask"], "(((()))))")
+            self.assertEqual(len(got[0]["rna_seq"]), len(got[0]["structure_mask"]))
+
+            with open(os.path.join(out_dir, "rejected.csv"),
+                      encoding="utf-8-sig", newline="") as src:
+                rejected = list(csv.DictReader(src))
+            self.assertEqual(len(rejected), 1)
+            self.assertEqual(rejected[0]["id"], "bad")
+            self.assertEqual(rejected[0]["_source_row_index"], "2")
+            self.assertIn("原长不一致", rejected[0]["_rejection_reason"])
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                vcode = validator.main([
+                    os.path.join(out_dir, "cleaned.csv"), "--raw-input", source])
+            self.assertEqual(vcode, 0, buf.getvalue())
+            self.assertIn("被隔离行复核", buf.getvalue())
+
+    def test_validator_detects_tampering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "mini.csv")
+            self._write_csv(source, self.sample, self.fields)
+            out_dir = os.path.join(tmp, "out")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([
+                    source, "--out", out_dir, "--align-col", "structure"]), 0)
+            cleaned_path = os.path.join(out_dir, "cleaned.csv")
+
+            # 1) 篡改成品：放入一个字母表外字符，独立复核必须失败
+            with open(cleaned_path, encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                rows = list(reader)
+                fields = reader.fieldnames
+            rows[0]["rna_seq"] = "X" + rows[0]["rna_seq"][1:]
+            with open(cleaned_path, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                bad_code = validator.main([cleaned_path, "--raw-input", source])
+            self.assertEqual(bad_code, 1)
+            self.assertIn("字母表外字符", buf.getvalue())
+
+            # 2) 重建干净产物，篡改原始输入的一个碱基：回读重算必须发现不一致
+            out_dir2 = os.path.join(tmp, "out2")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([
+                    source, "--out", out_dir2, "--align-col", "structure"]), 0)
+            tampered_raw = os.path.join(tmp, "tampered_raw.csv")
+            changed = [dict(r) for r in self.sample]
+            changed[0]["rna_seq"] = "C" + changed[0]["rna_seq"][1:]
+            self._write_csv(tampered_raw, changed, self.fields)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                bad_code2 = validator.main([
+                    os.path.join(out_dir2, "cleaned.csv"),
+                    "--raw-input", tampered_raw])
+            self.assertEqual(bad_code2, 1)
+            self.assertIn("与原始输入重算不一致(序列)", buf2.getvalue())
+
+    def test_explicit_columns_and_failure_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "mini.csv")
+            self._write_csv(source, self.sample, self.fields)
+
+            explicit_dir = os.path.join(tmp, "explicit")
+            with self.assertRaises(CurateInputError) as ctx:
+                run(_parser().parse_args([
+                    source, "--seq-col", "Sequence,dna_seq", "--out", explicit_dir]))
+            self.assertIn("指定列不存在", str(ctx.exception))
+            self.assertIn("Sequence", str(ctx.exception))
+            self.assertFalse(os.path.exists(os.path.join(explicit_dir, "cleaned.csv")))
+
+            single = run(_parser().parse_args([
+                source, "--seq-col", "dna_seq", "--out", os.path.join(tmp, "single")]))
+            self.assertEqual(single["sequence_columns"], ["dna_seq"])
+
+            no_seq = os.path.join(tmp, "no_sequence.csv")
+            self._write_csv(no_seq,
+                            [{"id": r["id"], "note": r["note"]} for r in self.sample])
+            failed_dir = os.path.join(tmp, "failed")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                failed_code = main([no_seq, "--out", failed_dir])
+            self.assertEqual(failed_code, 2)
+            self.assertIn("未能可靠识别", stdout.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(failed_dir, "cleaned.csv")))
+
+
+if __name__ == "__main__":
+    unittest.main()

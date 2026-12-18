@@ -63,7 +63,7 @@ def main(argv=None):
                 return 2
         for row in reader:
             seq = row.get(args.seq_col) or ""
-            ref = (row.get(args.ref_col) or "").upper()
+            ref = rna_to_dna(row.get(args.ref_col) or "").upper()
             if not seq or not ref:
                 continue
             for m in PLACEHOLDER_RE.finditer(seq):

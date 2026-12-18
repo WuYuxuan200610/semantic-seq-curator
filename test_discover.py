@@ -1,19 +1,16 @@
-"""发现循环回归测试：观察 → LLM 提假设 → 代码验证 → 裁定。
+"""发现循环回归测试（标准 unittest）：观察 → LLM 提假设 → 代码验证 → 裁定。
 
-重点验证这个模块的**纪律**，而不只是它能跑：
-  - 模型只能从受支持的预测清单里选；
-  - 模型给出不受支持的预测 → 置空 → 该假设判 UNTESTABLE，绝不当成通过；
-  - 样本不足 → UNTESTABLE（不允许小样本下结论）；
-  - 参照列缺失 → UNTESTABLE（不给"看起来像"留后门）；
-  - 侧翼只收字母：混入噪声时不得把样本数静默变成 0（这是本项目踩过的真实缺陷）。
-
-全部离线运行，不连任何模型。
+全部离线运行，不连任何模型。运行：
+    python -m unittest discover -s . -p "test_*.py"
+或：python test_discover.py
 """
 import contextlib
+import csv
 import io
 import json
 import os
-import sys
+import tempfile
+import unittest
 
 from discover_conventions import (
     DOCUMENTED_SOURCES,
@@ -34,26 +31,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEMO = os.path.join(HERE, "examples", "convention_discovery_demo.csv")
 ANCHOR = os.path.join(HERE, "examples", "placeholder_anchor_demo.csv")
 
-FAILURES = []
-
-
-def check(name, condition):
-    print(("PASS  " if condition else "FAIL  ") + name)
-    if not condition:
-        FAILURES.append(name)
-
-
-def run_cli(argv):
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        code = main(argv)
-    return code, buf.getvalue()
-
 
 def table_part(out):
     """只取裁定表格的表格体（两条长分隔线之间）。
 
-    不能用"图例文字"来切分：等级说明里本来就写着 CONFIRMED 等字样，
+    不能用“图例文字”来切分：等级说明里本来就写着 CONFIRMED 等字样，
     切不干净会把图例当成表格行，导致断言失真。
     """
     lines = out.splitlines()
@@ -64,186 +46,243 @@ def table_part(out):
     return out
 
 
-# ---------------------------------------------------------------- 受支持的预测是封闭集合
-check("受支持的预测清单非空且命名稳定",
-      "span_equals_number_in_token" in SUPPORTED_PREDICTIONS
-      and "span_equals_token_width" in SUPPORTED_PREDICTIONS)
+class DiscoverTests(unittest.TestCase):
+    def run_cli(self, argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(argv)
+        return code, buf.getvalue()
 
-# ---------------------------------------------------------------- 输出解析的纪律
-ok, err = parse_hypotheses(json.dumps([
-    {"pattern": "star_bracket_number", "hypothesis": "计数",
-     "prediction": "span_equals_number_in_token"}]))
-check("合法 JSON 可解析", len(ok) == 1 and not err
-      and ok[0]["prediction"] == "span_equals_number_in_token")
+    def test_supported_predictions_and_parse_discipline(self):
+        self.assertIn("span_equals_number_in_token", SUPPORTED_PREDICTIONS)
+        self.assertIn("span_equals_token_width", SUPPORTED_PREDICTIONS)
 
-bad, err2 = parse_hypotheses(json.dumps([
-    {"pattern": "star_bracket_number", "hypothesis": "计数",
-     "prediction": "我用眼睛看出来的"}]))
-check("不受支持的预测名被置空并留痕",
-      len(bad) == 1 and bad[0]["prediction"] == ""
-      and "不受支持" in bad[0]["rationale"])
+        ok, err = parse_hypotheses(json.dumps([
+            {"pattern": "star_bracket_number", "hypothesis": "计数",
+             "prediction": "span_equals_number_in_token"}]))
+        self.assertEqual(len(ok), 1)
+        self.assertFalse(err)
+        self.assertEqual(ok[0]["prediction"], "span_equals_number_in_token")
 
-not_json, err3 = parse_hypotheses("我觉得是计数")
-check("非 JSON 输出被拒绝且给出原因",
-      not_json == [] and "不是合法 JSON" in err3)
+        bad, _ = parse_hypotheses(json.dumps([
+            {"pattern": "star_bracket_number", "hypothesis": "计数",
+             "prediction": "我用眼睛看出来的"}]))
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(bad[0]["prediction"], "")
+        self.assertIn("不受支持", bad[0]["rationale"])
 
-# ---------------------------------------------------------------- 裁定阈值
-check("样本不足不得下结论", verdict(1.0, MIN_SAMPLES - 1) == "UNTESTABLE")
-check("高命中率判 CONFIRMED", verdict(1.0, 1000) == "CONFIRMED")
-check("低命中率判 REFUTED", verdict(0.0, 1000) == "REFUTED")
-check("命中率缺失判 UNTESTABLE", verdict(None, 1000) == "UNTESTABLE")
+        not_json, err3 = parse_hypotheses("我觉得是计数")
+        self.assertEqual(not_json, [])
+        self.assertIn("不是合法 JSON", err3)
 
-# ---------------------------------------------------------------- 观察阶段
-profile = observe(DEMO, "seq_with_markers", 1000)
-suspects = {s["pattern"]: s for s in profile["seq_with_markers"]["suspects"]}
-check("观察到 *[k]* 记号", "star_bracket_number" in suspects
-      and suspects["star_bracket_number"]["count"] > 0)
-check("观察到小写字母", "lowercase_letters" in suspects
-      and suspects["lowercase_letters"]["count"] > 0)
+    def test_verdict_thresholds(self):
+        self.assertEqual(verdict(1.0, MIN_SAMPLES - 1), "UNTESTABLE")
+        self.assertEqual(verdict(1.0, 1000), "CONFIRMED")
+        self.assertEqual(verdict(0.0, 1000), "REFUTED")
+        self.assertEqual(verdict(None, 1000), "UNTESTABLE")
 
-# ---------------------------------------------------------------- 侧翼只收字母（真实缺陷回归）
-seq = "AAAA*[3]*GGGG"
-probe = probe_anchor_span(DEMO, "seq_with_markers", "reference_sequence",
-                          suspects["lowercase_letters"]["regex"], 15, 500)
-check("侧翼不受记号污染：小写样本数 > 0（曾静默为 0）", probe["tested"] > 0)
+    def test_observe_and_short_flank(self):
+        profile = observe(DEMO, "seq_with_markers", 1000)
+        suspects = {s["pattern"]: s for s in
+                    profile["seq_with_markers"]["suspects"]}
+        self.assertIn("star_bracket_number", suspects)
+        self.assertGreater(suspects["star_bracket_number"]["count"], 0)
+        self.assertIn("lowercase_letters", suspects)
+        self.assertGreater(suspects["lowercase_letters"]["count"], 0)
 
-# ---------------------------------------------------------------- 端到端（合成演示数据）
-code, out = run_cli([DEMO, "--seq-col", "seq_with_markers",
-                     "--ref-col", "reference_sequence", "--llm", "mock"])
-check("发现循环端到端返回 0", code == 0)
-check("计数假设被 CONFIRMED", "CONFIRMED" in table_part(out))
-check("宽度假设未被误判为成立（应 WEAK 或 REFUTED）",
-      "WEAK" in table_part(out) or "REFUTED" in table_part(out))
-check("小写假设被 CONFIRMED 且样本非零",
-      "lowercase_letters" in out and "0        —" not in out)
+        probe = probe_anchor_span(
+            DEMO, "seq_with_markers", "reference_sequence",
+            suspects["lowercase_letters"]["regex"], 15, 500)
+        self.assertGreater(probe["tested"], 0)
 
-# ------------------------------------------- 缺参照列且未接检索：一律 UNTESTABLE
-code2, out2 = run_cli([DEMO, "--seq-col", "seq_with_markers", "--llm", "mock"])
-check("无参照列且未接检索接口时全部 UNTESTABLE（不给猜测留后门）",
-      code2 == 0 and "UNTESTABLE" in table_part(out2)
-      and "CONFIRMED" not in table_part(out2)
-      and "REFUTED" not in table_part(out2)
-      and "DOCUMENTED" not in table_part(out2))
+        # 记号靠近序列开头，左侧只剩 3 个字母：必须仍能锚定
+        seq = "ACG*[2]*" + "TTTGGGCCCAAATTTGGGCCC"
+        ref = "ACG" + "GT" + "TTTGGGCCCAAATTTGGGCCC"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "short_prefix.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=["id", "seq", "ref"])
+                writer.writeheader()
+                writer.writerow({"id": "s1", "seq": seq, "ref": ref})
+            result = probe_anchor_span(
+                path, "seq", "ref", r"\*\[ *(\d+)\]\*", 15, 100)
+            self.assertEqual(result["tested"], 1)
+            self.assertEqual(result["spans"], [2])
 
-# ---------------------------------------------------------------- 样本太少 → 不裁定
-code3, out3 = run_cli([ANCHOR, "--seq-col", "seq_with_placeholder",
-                       "--ref-col", "reference_sequence", "--llm", "mock"])
-check("仅 3 行样本时不下结论",
-      code3 == 0 and "UNTESTABLE" in table_part(out3)
-      and "CONFIRMED" not in table_part(out3))
+    def test_observe_angle_and_tilde_question_patterns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tokens.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=["seq"])
+                writer.writeheader()
+                writer.writerow({"seq": "ACGU<m6A>ACGU~?~ACGU"})
+            profile = observe(path, "seq", 100)
+            suspects = {s["pattern"] for s in profile["seq"]["suspects"]}
+            self.assertIn("angle_modification_tag", suspects)
+            self.assertIn("tilde_question_tag", suspects)
 
-# ---------------------------------------------------------------- 外部证据层
-HITS = [
-    {"title": "工具文档", "url": "https://real.example/docs#marker",
-     "snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠为记号。"},
-    {"title": "论坛贴", "url": "https://real.example/forum/1",
-     "snippet": "这个记号在不同流程里含义不一致，请以工具文档为准。"},
-]
+    def test_rna_reference_conversion(self):
+        left = "ACGUGCAUCCGAAUGCGUG"
+        right = "UGCAUCGGAAUCCGUAUGCG"
+        rows = []
+        for i in range(30):
+            rows.append({"id": f"r{i}", "seq": left + "*[3]*" + right,
+                         "ref": left + "UUU" + right})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rna_ref.csv")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=["id", "seq", "ref"])
+                writer.writeheader()
+                writer.writerows(rows)
+            result = probe_anchor_span(
+                path, "seq", "ref", r"\*\[ *(\d+)\]\*", 15, 100)
+            self.assertEqual(result["tested"], 30)
+            self.assertTrue(all(span == 3 for span in result["spans"]))
 
-# 防幻觉核心：模型不得引用检索结果里不存在的链接
-ghost = json.dumps({"claim": "它是计数", "source_url": "https://made-up.example/x",
-                    "supporting_snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠为记号。",
-                    "source_type": "official_docs"}, ensure_ascii=False)
-claim, why = parse_claim(ghost, HITS)
-check("引用不存在的来源被拒绝（防编造引用）", claim is None and "不存在" in why)
+    def test_end_to_end_demo(self):
+        code, out = self.run_cli([
+            DEMO, "--seq-col", "seq_with_markers",
+            "--ref-col", "reference_sequence", "--llm", "mock"])
+        self.assertEqual(code, 0)
+        body = table_part(out)
+        self.assertIn("CONFIRMED", body)
+        self.assertTrue("WEAK" in body or "REFUTED" in body)
+        self.assertIn("lowercase_letters", out)
+        self.assertNotIn("0        —", out)
 
-# 支撑片段必须真的来自来源
-mismatch = json.dumps({"claim": "它是计数", "source_url": "https://real.example/docs#marker",
-                       "supporting_snippet": "文档里根本没写这句话。",
-                       "source_type": "official_docs"}, ensure_ascii=False)
-claim2, why2 = parse_claim(mismatch, HITS)
-check("支撑片段与来源不符被拒绝", claim2 is None and "不符" in why2)
+        code2, out2 = self.run_cli([
+            DEMO, "--seq-col", "seq_with_markers", "--llm", "mock"])
+        body2 = table_part(out2)
+        self.assertEqual(code2, 0)
+        self.assertIn("UNTESTABLE", body2)
+        for word in ("CONFIRMED", "REFUTED", "DOCUMENTED"):
+            self.assertNotIn(word, body2)
 
-# 合法引用被接受，并按来源类型定级
-good = json.dumps({"claim": "k 是被折叠的残基数",
-                   "source_url": "https://real.example/docs#marker",
-                   "supporting_snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠为记号。",
-                   "source_type": "official_docs"}, ensure_ascii=False)
-claim3, why3 = parse_claim(good, HITS)
-check("合法引用被接受", claim3 is not None and not why3)
-check("官方文档 → DOCUMENTED", external_verdict(claim3) == "DOCUMENTED")
+        code3, out3 = self.run_cli([
+            ANCHOR, "--seq-col", "seq_with_placeholder",
+            "--ref-col", "reference_sequence", "--llm", "mock"])
+        body3 = table_part(out3)
+        self.assertEqual(code3, 0)
+        self.assertIn("UNTESTABLE", body3)
+        self.assertNotIn("CONFIRMED", body3)
 
-forum = dict(claim3, source_type="forum")
-check("论坛来源降级为 UNVERIFIED_HYPOTHESIS（可靠性不足）",
-      external_verdict(forum) == "UNVERIFIED_HYPOTHESIS")
-check("未提取到结论 → UNTESTABLE", external_verdict(None) == "UNTESTABLE")
-check("DOCUMENTED 与 CONFIRMED 在清单中是不同等级",
-      "DOCUMENTED" in VERDICT_MEANING and "CONFIRMED" in VERDICT_MEANING
-      and "official_docs" in DOCUMENTED_SOURCES)
+    def test_external_evidence_anti_hallucination(self):
+        hits = [
+            {"title": "工具文档", "url": "https://real.example/docs#marker",
+             "snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠为记号。"},
+            {"title": "论坛贴", "url": "https://real.example/forum/1",
+             "snippet": "这个记号在不同流程里含义不一致，请以工具文档为准。"},
+        ]
+        ghost = json.dumps({
+            "claim": "它是计数", "source_url": "https://made-up.example/x",
+            "supporting_snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠为记号。",
+            "source_type": "official_docs"}, ensure_ascii=False)
+        claim, why = parse_claim(ghost, hits)
+        self.assertIsNone(claim)
+        self.assertIn("不存在", why)
 
-# 端到端：无参照列时走外部证据，且不同记号得到不同结论
-code4, out4 = run_cli([DEMO, "--seq-col", "seq_with_markers",
-                       "--llm", "mock", "--search", "mock"])
-check("无参照列时仍能给出结论（不再一律 UNTESTABLE）",
-      code4 == 0 and "DOCUMENTED" in table_part(out4))
-check("未查到记载的记号仍为 UNTESTABLE（不硬套）",
-      "UNTESTABLE" in table_part(out4))
-check("外部来源与其原文片段被打印出来",
-      "real" not in out4 and "example.invalid" in out4 and "残基未能确定" in out4)
+        mismatch = json.dumps({
+            "claim": "它是计数",
+            "source_url": "https://real.example/docs#marker",
+            "supporting_snippet": "文档里根本没写这句话。",
+            "source_type": "official_docs"}, ensure_ascii=False)
+        claim2, why2 = parse_claim(mismatch, hits)
+        self.assertIsNone(claim2)
+        self.assertIn("不符", why2)
 
-# ------------------------------------------- 两阶段 agent 模式：清单 → 证据 → 裁定
-import tempfile
+        good = json.dumps({
+            "claim": "k 是被折叠的残基数",
+            "source_url": "https://real.example/docs#marker",
+            "supporting_snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠为记号。",
+            "source_type": "official_docs"}, ensure_ascii=False)
+        claim3, why3 = parse_claim(good, hits)
+        self.assertIsNotNone(claim3)
+        self.assertFalse(why3)
+        self.assertEqual(external_verdict(claim3), "DOCUMENTED")
 
-TMP = tempfile.mkdtemp(prefix="discover_test_")
-QFILE = os.path.join(TMP, "queries.json")
-EFILE = os.path.join(TMP, "evidence.json")
+        forum = dict(claim3, source_type="forum")
+        self.assertEqual(external_verdict(forum), "UNVERIFIED_HYPOTHESIS")
+        self.assertEqual(external_verdict(None), "UNTESTABLE")
+        self.assertIn("DOCUMENTED", VERDICT_MEANING)
+        self.assertIn("CONFIRMED", VERDICT_MEANING)
+        self.assertIn("official_docs", DOCUMENTED_SOURCES)
 
-# 第一趟：产出待查清单
-code5, out5 = run_cli([DEMO, "--seq-col", "seq_with_markers", "--llm", "mock",
-                       "--emit-queries", QFILE])
-check("待查清单模式返回 0", code5 == 0)
-check("清单文件已生成", os.path.isfile(QFILE))
-with open(QFILE, encoding="utf-8-sig") as f:
-    manifest = json.load(f)
-check("清单含未解决记号与检索式建议",
-      manifest["unresolved"] and manifest["unresolved"][0]["suggested_queries"])
-check("检索式建议含代码搜索优先顺序（实测网页搜索对记号无效）",
-      "code_search" in manifest["unresolved"][0]["suggested_queries"]
-      and "search_strategy" in manifest
-      and manifest["search_strategy"]["first_choice"].startswith("代码搜索"))
-check("清单含证据质量规则与回填 schema",
-      "DOCUMENTED" in manifest["evidence_quality_rules"]
-      and "response_schema" in manifest)
-check("清单说明由 agent 执行检索",
-      any("联网" in s for s in manifest["instructions"]))
+    def test_mock_search_mode(self):
+        code4, out4 = self.run_cli([
+            DEMO, "--seq-col", "seq_with_markers", "--llm", "mock",
+            "--search", "mock"])
+        body4 = table_part(out4)
+        self.assertEqual(code4, 0)
+        self.assertIn("DOCUMENTED", body4)
+        self.assertIn("UNTESTABLE", body4)
+        self.assertNotIn("real", out4)
+        self.assertIn("example.invalid", out4)
+        self.assertIn("残基未能确定", out4)
 
-# 第二趟：agent 写回证据（含 BOM，模拟真实写文件）
-evidence = {
-    "star_bracket_number": {
-        "search_queries": ["marker notation"],
-        "hits": [{"title": "工具文档", "url": "https://real.example/docs#m",
-                  "snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠。"}],
-        # 故意用 text 字段（文档 schema 的写法），验证字段名兼容
-        "claim": {"text": "k 是被折叠的残基数", "source_url": "https://real.example/docs#m",
-                  "supporting_snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠。",
-                  "source_type": "official_docs"},
-    },
-    "lowercase_letters": {
-        "search_queries": ["lowercase"],
-        "hits": [{"title": "无关页", "url": "https://real.example/other",
-                  "snippet": "与本记号无关的内容。"}],
-        "claim": {"text": "小写代表低置信度", "source_url": "https://real.example/other",
-                  "supporting_snippet": "小写代表低置信度", "source_type": "official_docs"},
-    },
-}
-with open(EFILE, "w", encoding="utf-8-sig") as f:
-    json.dump(evidence, f, ensure_ascii=False)
+    def test_two_phase_agent_exchange(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            qfile = os.path.join(tmp, "queries.json")
+            efile = os.path.join(tmp, "evidence.json")
 
-code6, out6 = run_cli([DEMO, "--seq-col", "seq_with_markers", "--llm", "mock",
-                       "--evidence", EFILE])
-body6 = table_part(out6)
-check("证据喂回模式返回 0", code6 == 0)
-check("带 BOM 的证据文件可读（真实写文件常见）", "无法读取" not in out6)
-check("claim.text 字段名被兼容", "DOCUMENTED" in body6)
-check("片段与来源不符的结论被拒", body6.count("UNTESTABLE") >= 1)
-check("引用的真实来源被打印", "real.example/docs#m" in out6)
+            code5, _ = self.run_cli([
+                DEMO, "--seq-col", "seq_with_markers", "--llm", "mock",
+                "--emit-queries", qfile])
+            self.assertEqual(code5, 0)
+            self.assertTrue(os.path.isfile(qfile))
+            with open(qfile, encoding="utf-8-sig") as fh:
+                manifest = json.load(fh)
+            self.assertTrue(manifest["unresolved"])
+            self.assertTrue(manifest["unresolved"][0]["suggested_queries"])
+            self.assertIn("code_search",
+                          manifest["unresolved"][0]["suggested_queries"])
+            self.assertIn("search_strategy", manifest)
+            self.assertTrue(manifest["search_strategy"]["first_choice"]
+                            .startswith("代码搜索"))
+            self.assertIn("DOCUMENTED", manifest["evidence_quality_rules"])
+            self.assertIn("response_schema", manifest)
+            self.assertTrue(any("联网" in s for s in manifest["instructions"]))
 
-# 互斥参数
-code7, out7 = run_cli([DEMO, "--seq-col", "seq_with_markers", "--llm", "mock",
-                       "--emit-queries", QFILE, "--evidence", EFILE])
-check("--emit-queries 与 --evidence 互斥报错", code7 == 2)
+            evidence = {
+                "star_bracket_number": {
+                    "search_queries": ["marker notation"],
+                    "hits": [{"title": "工具文档",
+                              "url": "https://real.example/docs#m",
+                              "snippet": "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠。"}],
+                    "claim": {"text": "k 是被折叠的残基数",
+                              "source_url": "https://real.example/docs#m",
+                              "supporting_snippet":
+                                  "标记 *[k]* 表示该位置原有 k 个残基未能确定，已折叠。",
+                              "source_type": "official_docs"},
+                },
+                "lowercase_letters": {
+                    "search_queries": ["lowercase"],
+                    "hits": [{"title": "无关页",
+                              "url": "https://real.example/other",
+                              "snippet": "与本记号无关的内容。"}],
+                    "claim": {"text": "小写代表低置信度",
+                              "source_url": "https://real.example/other",
+                              "supporting_snippet": "小写代表低置信度",
+                              "source_type": "official_docs"},
+                },
+            }
+            with open(efile, "w", encoding="utf-8-sig") as fh:
+                json.dump(evidence, fh, ensure_ascii=False)
 
-print()
-if FAILURES:
-    raise SystemExit(f"失败 {len(FAILURES)} 项: {FAILURES}")
-print("所有断言通过")
+            code6, out6 = self.run_cli([
+                DEMO, "--seq-col", "seq_with_markers", "--llm", "mock",
+                "--evidence", efile])
+            body6 = table_part(out6)
+            self.assertEqual(code6, 0)
+            self.assertNotIn("无法读取", out6)
+            self.assertIn("DOCUMENTED", body6)
+            self.assertGreaterEqual(body6.count("UNTESTABLE"), 1)
+            self.assertIn("real.example/docs#m", out6)
+
+            code7, _ = self.run_cli([
+                DEMO, "--seq-col", "seq_with_markers", "--llm", "mock",
+                "--emit-queries", qfile, "--evidence", efile])
+            self.assertEqual(code7, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

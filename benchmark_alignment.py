@@ -47,26 +47,23 @@ def run_curate(csv_path, out_dir, seq_col, align_col):
 
 def count_misaligned(cleaned_path, seq_col, align_col):
     """统计序列列与注释列长度不一致的行数。"""
-    seq_field = f"{seq_col}_curated"
-    aligned_field = f"{align_col}_curated"
     rows = misaligned = 0
     with open(cleaned_path, encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         fields = reader.fieldnames or []
-        if seq_field not in fields:
-            raise RuntimeError(f"产物里找不到 {seq_field}；它真的是 curate.py 的输出吗？")
-        use_curated = aligned_field in fields
-        if not use_curated and align_col not in fields:
-            raise RuntimeError(f"产物里既没有 {aligned_field} 也没有 {align_col}")
+        if seq_col not in fields:
+            raise RuntimeError(f"产物里找不到序列列 {seq_col}；它真的是 curate.py 的输出吗？")
+        if align_col not in fields:
+            raise RuntimeError(f"产物里找不到注释列 {align_col}")
         for row in reader:
-            seq = row.get(seq_field) or ""
-            other = row.get(aligned_field if use_curated else align_col) or ""
+            seq = row.get(seq_col) or ""
+            other = row.get(align_col) or ""
             if not seq or not other:
                 continue
             rows += 1
             if len(seq) != len(other):
                 misaligned += 1
-    return rows, misaligned, use_curated
+    return rows, misaligned
 
 
 def main(argv=None):
@@ -102,8 +99,8 @@ def main(argv=None):
                 return 2
             seq_col = matched[0]
 
-        rows_on, bad_on, _ = count_misaligned(cleaned_on, seq_col, args.align_col)
-        rows_off, bad_off, used_curated = count_misaligned(cleaned_off, seq_col, args.align_col)
+        rows_on, bad_on = count_misaligned(cleaned_on, seq_col, args.align_col)
+        rows_off, bad_off = count_misaligned(cleaned_off, seq_col, args.align_col)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -121,8 +118,6 @@ def main(argv=None):
     print(f"{label_b:<40}{rows_off:>9,}{bad_off:>9,}"
           f"{100 * bad_off / max(1, rows_off):>9.3f}%")
     print("-" * 76)
-    if not used_curated:
-        print("说明：配置 B 的产物没有同步后的注释列，这里回退用原始注释列比较长度。")
     print(f"同步变换消除的错位行数：{bad_off - bad_on:,}")
     if rows_off and (bad_off - bad_on) > 0:
         print(f"若不做同步，约 {100 * bad_off / rows_off:.1f}% 的行会出现序列/注释错位。")
